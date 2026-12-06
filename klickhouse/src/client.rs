@@ -38,13 +38,24 @@ struct InnerClient<R: ClickhouseRead, W: ClickhouseWrite> {
     output: InternalClientOut<W>,
     options: ClientOptions,
     pending_queries: VecDeque<PendingQuery>,
-    executing_query: Option<(Uuid, mpsc::Sender<Result<Block>>)>,
+    executing_query: Option<ExecutingQuery>,
     progress: broadcast::Sender<(Uuid, Progress)>,
 }
 
 struct PendingQuery {
     query: String,
     response: oneshot::Sender<mpsc::Receiver<Result<Block>>>,
+    cancel_if_abandoned: bool,
+}
+
+struct ExecutingQuery {
+    id: Uuid,
+    sender: mpsc::Sender<Result<Block>>,
+    /// Ask the server to stop the query once the caller drops its receiver. Set
+    /// for reads only: an insert or `execute_now` drops its receiver on purpose
+    /// and must still complete.
+    cancel_if_abandoned: bool,
+    cancel_sent: bool,
 }
 
 impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
@@ -88,7 +99,12 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
 
         let (sender, receiver) = mpsc::channel(32);
         query.response.send(receiver).ok();
-        self.executing_query = Some((id, sender));
+        self.executing_query = Some(ExecutingQuery {
+            id,
+            sender,
+            cancel_if_abandoned: query.cancel_if_abandoned,
+            cancel_sent: false,
+        });
         self.output
             .send_data(
                 Block {
@@ -107,8 +123,16 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
 
     async fn handle_request(&mut self, request: ClientRequest) -> Result<()> {
         match request.data {
-            ClientRequestData::Query { query, response } => {
-                let query = PendingQuery { query, response };
+            ClientRequestData::Query {
+                query,
+                response,
+                cancel_if_abandoned,
+            } => {
+                let query = PendingQuery {
+                    query,
+                    response,
+                    cancel_if_abandoned,
+                };
                 if self.pending_queries.is_empty() && self.executing_query.is_none() {
                     self.dispatch_query(query).await?;
                 } else {
@@ -133,8 +157,8 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
                 ))
             }
             ServerPacket::Data(block) => {
-                if let Some((_, current)) = self.executing_query.as_ref() {
-                    current.send(Ok(block.block)).await.ok();
+                if let Some(current) = self.executing_query.as_ref() {
+                    current.sender.send(Ok(block.block)).await.ok();
                 } else {
                     return Err(KlickhouseError::ProtocolError(
                         "received data block, but no pending queries".to_string(),
@@ -142,8 +166,8 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
                 }
             }
             ServerPacket::Exception(e) => {
-                if let Some((_, current)) = self.executing_query.take() {
-                    current.send(Err(e.emit())).await.ok();
+                if let Some(current) = self.executing_query.take() {
+                    current.sender.send(Err(e.emit())).await.ok();
                     if let Some(query) = self.pending_queries.pop_front() {
                         self.dispatch_query(query).await?;
                     }
@@ -152,8 +176,8 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
                 }
             }
             ServerPacket::Progress(progress) => {
-                if let Some((id, _)) = &self.executing_query {
-                    let _ = self.progress.send((*id, progress));
+                if let Some(current) = &self.executing_query {
+                    let _ = self.progress.send((current.id, progress));
                 }
             }
             ServerPacket::Pong => {}
@@ -179,11 +203,22 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
         Ok(())
     }
 
-    /// Whether the caller dropped the receiver of the executing query.
-    fn query_abandoned(&self) -> bool {
-        self.executing_query
-            .as_ref()
-            .is_some_and(|(_, sender)| sender.is_closed())
+    /// If the caller dropped a read that is still executing, ask the server to stop
+    /// it. The connection keeps draining until the server ends the query, so it
+    /// stays usable, but it no longer streams the rest of an abandoned result.
+    async fn cancel_abandoned_query(&mut self) -> Result<()> {
+        let Some(current) = self.executing_query.as_mut() else {
+            return Ok(());
+        };
+        if current.cancel_if_abandoned && !current.cancel_sent && current.sender.is_closed() {
+            current.cancel_sent = true;
+            debug!(
+                "cancelling clickhouse query {}: the caller dropped it",
+                current.id
+            );
+            self.output.send_cancel().await?;
+        }
+        Ok(())
     }
 
     async fn run_inner(mut self, mut input: Receiver<ClientRequest>) -> Result<()> {
@@ -209,14 +244,7 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
                 packet = self.input.receive_packet() => {
                     let packet = packet?;
                     self.receive_packet(packet).await?;
-                    if self.query_abandoned() {
-                        // Nobody reads the rest of this result. Closing the
-                        // socket makes the server cancel the query, and marks the
-                        // client closed so a pool discards it instead of handing
-                        // out a connection still busy streaming the old result.
-                        debug!("closing clickhouse connection: the caller dropped an executing query");
-                        return Ok(());
-                    }
+                    self.cancel_abandoned_query().await?;
                 },
             }
         }
@@ -233,6 +261,7 @@ enum ClientRequestData {
     Query {
         query: String,
         response: oneshot::Sender<mpsc::Receiver<Result<Block>>>,
+        cancel_if_abandoned: bool,
     },
     SendData {
         block: Block,
@@ -325,9 +354,19 @@ impl Client {
 
     /// Sends a query string and read column blocks over a stream.
     /// You probably want [`Client::query()`]
+    ///
+    /// Dropping the stream before it ends asks the server to cancel the query.
     pub async fn query_raw(
         &self,
         query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
+    ) -> Result<impl Stream<Item = Result<Block>>> {
+        self.query_raw_inner(query, true).await
+    }
+
+    async fn query_raw_inner(
+        &self,
+        query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
+        cancel_if_abandoned: bool,
     ) -> Result<impl Stream<Item = Result<Block>>> {
         let (sender, receiver) = oneshot::channel();
         self.sender
@@ -335,6 +374,7 @@ impl Client {
                 data: ClientRequestData::Query {
                     query: query.try_into()?.0,
                     response: sender,
+                    cancel_if_abandoned,
                 },
             })
             .await
@@ -378,6 +418,7 @@ impl Client {
                 data: ClientRequestData::Query {
                     query: query.try_into()?.0,
                     response: sender,
+                    cancel_if_abandoned: false,
                 },
             })
             .await
@@ -443,6 +484,7 @@ impl Client {
                 data: ClientRequestData::Query {
                     query: query.try_into()?.0.trim().to_string(),
                     response: sender,
+                    cancel_if_abandoned: false,
                 },
             })
             .await
@@ -541,7 +583,15 @@ impl Client {
         &self,
         query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
     ) -> Result<impl Stream<Item = Result<T>>> {
-        let raw = self.query_raw(query).await?;
+        self.query_inner(query, true).await
+    }
+
+    async fn query_inner<T: Row>(
+        &self,
+        query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
+        cancel_if_abandoned: bool,
+    ) -> Result<impl Stream<Item = Result<T>>> {
+        let raw = self.query_raw_inner(query, cancel_if_abandoned).await?;
         Ok(raw.flat_map(|block| match block {
             Ok(mut block) => stream::iter(
                 block
@@ -593,7 +643,7 @@ impl Client {
         &self,
         query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
     ) -> Result<()> {
-        let mut stream = self.query::<RawRow>(query).await?;
+        let mut stream = self.query_inner::<RawRow>(query, false).await?;
         while let Some(next) = stream.next().await {
             next?;
         }
@@ -605,7 +655,7 @@ impl Client {
         &self,
         query: impl TryInto<ParsedQuery, Error = KlickhouseError>,
     ) -> Result<()> {
-        let _ = self.query::<RawRow>(query).await?;
+        let _ = self.query_inner::<RawRow>(query, false).await?;
         Ok(())
     }
 

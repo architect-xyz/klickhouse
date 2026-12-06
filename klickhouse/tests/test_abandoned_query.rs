@@ -1,11 +1,16 @@
 use futures_util::StreamExt;
 use klickhouse::RawRow;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// A caller that drops an endless query must not leave the connection busy:
-/// the client closes it, so a pool discards it and the server cancels the query.
+#[derive(klickhouse::Row, Debug, Clone, PartialEq)]
+struct AbandonRow {
+    id: u64,
+}
+
+/// Dropping an endless read cancels it on the server, so the same connection
+/// answers the next query instead of streaming the old result forever.
 #[tokio::test]
-async fn dropping_an_executing_query_closes_the_client() {
+async fn dropping_an_executing_read_cancels_it() {
     let client = super::get_client().await;
     let mut rows = client
         .query_raw("SELECT number FROM system.numbers")
@@ -14,26 +19,53 @@ async fn dropping_an_executing_query_closes_the_client() {
     rows.next().await.unwrap().unwrap();
     drop(rows);
 
-    for _ in 0..100 {
-        if client.is_closed() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("client still open 5s after its executing query was dropped");
+    let started = Instant::now();
+    let next = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.query_collect::<RawRow>("SELECT 1"),
+    )
+    .await
+    .expect("the next query waited behind the abandoned one")
+    .unwrap();
+    assert_eq!(next.len(), 1);
+    assert!(!client.is_closed());
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
-/// A query read to the end leaves the client open for the next one.
+/// `query_one` drops the rest of the result; the connection stays usable.
 #[tokio::test]
-async fn a_finished_query_keeps_the_client_open() {
+async fn query_one_leaves_the_client_usable() {
     let client = super::get_client().await;
-    let rows: Vec<RawRow> = client
-        .query_collect("SELECT number FROM system.numbers LIMIT 100000")
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 100000);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!client.is_closed());
+    for _ in 0..3 {
+        let _: RawRow = client
+            .query_one("SELECT number FROM system.numbers LIMIT 1000000")
+            .await
+            .unwrap();
+    }
     let again: Vec<RawRow> = client.query_collect("SELECT 1").await.unwrap();
     assert_eq!(again.len(), 1);
+    assert!(!client.is_closed());
+}
+
+/// An unconfirmed insert drops its receiver on purpose; it must not be cancelled.
+#[tokio::test]
+async fn an_unconfirmed_insert_still_lands() {
+    let client = super::get_client().await;
+    super::prepare_table("test_abandon_insert", "id UInt64", &client).await;
+    let rows: Vec<AbandonRow> = (0..1000).map(|id| AbandonRow { id }).collect();
+    client
+        .insert_native_block("INSERT INTO test_abandon_insert FORMAT Native", rows)
+        .await
+        .unwrap();
+    let count: Vec<RawRow> = client
+        .query_collect("SELECT count() FROM test_abandon_insert")
+        .await
+        .unwrap();
+    assert_eq!(count.len(), 1);
+    let landed: Vec<AbandonRow> = client
+        .query_collect("SELECT id FROM test_abandon_insert ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(landed.len(), 1000);
+    assert!(!client.is_closed());
 }
