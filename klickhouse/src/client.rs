@@ -179,6 +179,13 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
         Ok(())
     }
 
+    /// Whether the caller dropped the receiver of the executing query.
+    fn query_abandoned(&self) -> bool {
+        self.executing_query
+            .as_ref()
+            .is_some_and(|(_, sender)| sender.is_closed())
+    }
+
     async fn run_inner(mut self, mut input: Receiver<ClientRequest>) -> Result<()> {
         self.output
             .send_hello(ClientHello {
@@ -202,6 +209,14 @@ impl<R: ClickhouseRead + 'static, W: ClickhouseWrite> InnerClient<R, W> {
                 packet = self.input.receive_packet() => {
                     let packet = packet?;
                     self.receive_packet(packet).await?;
+                    if self.query_abandoned() {
+                        // Nobody reads the rest of this result. Closing the
+                        // socket makes the server cancel the query, and marks the
+                        // client closed so a pool discards it instead of handing
+                        // out a connection still busy streaming the old result.
+                        debug!("closing clickhouse connection: the caller dropped an executing query");
+                        return Ok(());
+                    }
                 },
             }
         }

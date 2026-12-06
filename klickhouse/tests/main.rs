@@ -1,4 +1,5 @@
 pub mod test;
+pub mod test_abandoned_query;
 pub mod test_bytes;
 pub mod test_decimal;
 pub mod test_flatten;
